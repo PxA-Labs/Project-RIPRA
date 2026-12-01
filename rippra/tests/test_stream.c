@@ -83,6 +83,7 @@ int main(void)
 
     /* A single erased window stays above the OK threshold but still needs repair. */
     double *partial = (double *) malloc((size_t) w * h * sizeof(double));
+    if (!partial) return 1;
     memcpy(partial, img, (size_t) w * h * sizeof(double));
     const rippra_subap *erased = &cal.subaps[0];
     for (int row = erased->row_min; row <= erased->row_max; ++row)
@@ -116,7 +117,8 @@ int main(void)
 
     /* A blank frame must park explicitly, rather than infer parking from slopes. */
     double *blank = (double *) calloc((size_t) w * h, sizeof(double));
-    r             = rippra_stream_process_one(s, blank, w, h);
+    if (!blank) return 1;
+    r = rippra_stream_process_one(s, blank, w, h);
     if (!r || r->dm_status != RIPPRA_DM_PARKED) return 2;
     for (int i = 0; i < mesh.nnodes; ++i)
         if (r->dm_commands[i] != 0) return 3;
