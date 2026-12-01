@@ -25,7 +25,7 @@ endif()
 set(RIPRA_SOURCES
   rippra/src/centroid.c rippra/src/recon.c rippra/src/io.c
   rippra/src/la.c rippra/src/stream.c rippra/src/rippra_api.c
-  rippra/src/simd.c
+  rippra/src/simd.c rippra/src/predictive_ao.c
 )
 
 # simd_avx2.c contains AVX2 intrinsics. It is intentionally limited to
@@ -61,6 +61,16 @@ if(UNIX)
 endif()
 target_include_directories(ripra PUBLIC rippra/include/)
 
+# Optional ONNX Runtime SDK (include/ and lib/ from the official release archive).
+set(RIPRA_ONNXRT_ROOT "" CACHE PATH "ONNX Runtime SDK root")
+if(RIPRA_ONNXRT_ROOT)
+  find_path(RIPRA_ONNXRT_INCLUDE onnxruntime_c_api.h PATHS "${RIPRA_ONNXRT_ROOT}/include" REQUIRED NO_DEFAULT_PATH)
+  find_library(RIPRA_ONNXRT_LIBRARY onnxruntime PATHS "${RIPRA_ONNXRT_ROOT}/lib" REQUIRED NO_DEFAULT_PATH)
+  target_include_directories(ripra PRIVATE "${RIPRA_ONNXRT_INCLUDE}")
+  target_link_libraries(ripra PUBLIC "${RIPRA_ONNXRT_LIBRARY}")
+  target_compile_definitions(ripra PRIVATE RIPRA_ONNXRT)
+endif()
+
 # ---- Tests -----------------------------------------------------------------
 if(RIPRA_BUILD_TESTS)
   enable_testing()
@@ -86,6 +96,13 @@ if(RIPRA_BUILD_TESTS)
   ripra_add_test(doc_example         rippra/tests/doc_example.c)
   ripra_add_test(test_simd           rippra/tests/test_simd.c)
   ripra_add_test(test_dm_safety      rippra/tests/test_dm_safety.c)
+  ripra_add_test(test_slope_completion rippra/tests/test_slope_completion.c)
+  if(RIPRA_ONNXRT_ROOT)
+    add_executable(test_slope_onnx rippra/tests/test_slope_onnx.c)
+    target_link_libraries(test_slope_onnx PRIVATE ripra)
+    add_executable(test_completion_artifact rippra/tests/test_completion_artifact.c)
+    target_link_libraries(test_completion_artifact PRIVATE ripra)
+  endif()
 
   # CUDA test: compile check (requires GPU to actually run; CI runs
   # continue-on-error).  Mark .c as CUDA so nvcc compiles it.

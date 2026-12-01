@@ -5,6 +5,7 @@
 #include "rippra/centroid.h"
 #include "rippra/la.h"
 #include "rippra/recon.h"
+#include "rippra/predictive_ao.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,24 +18,37 @@
 #include <pthread.h>
 #endif
 
+/* Completion policy remains private until the upstream quality gate lands. */
+enum
+{
+    STREAM_OK,
+    STREAM_DEGRADED,
+    STREAM_LOST
+};
+static int  stream_completion_policy(const int *mask, int nspots);
+static void stream_constrain_slopes(rippra_stream *s, double *dx, double *dy, const int *mask,
+                                    int nspots);
+
 /* ---- Internal ring buffer entry ----------------------------------------- */
-typedef struct {
-    int64_t frame_id;
-    double  timestamp_ms;
-    double *frame;           /* raw frame data (width * height) */
-    int     width, height;
-    int     occupied;        /* 1 = slot filled, waiting for processing */
-    int     processed;       /* 1 = processing done, result ready for dequeue */
+typedef struct
+{
+    int64_t              frame_id;
+    double               timestamp_ms;
+    double              *frame; /* raw frame data (width * height) */
+    int                  width, height;
+    int                  occupied;  /* 1 = slot filled, waiting for processing */
+    int                  processed; /* 1 = processing done, result ready for dequeue */
     rippra_stream_result result;
 } ring_entry;
 
 /* ---- Pipeline handle (opaque) -------------------------------------------- */
-struct rippra_stream {
+struct rippra_stream
+{
     /* Configuration copies */
-    rippa_config         cfg;
-    rippra_calibration   cal;
-    rippra_zonal_mesh    mesh;
-    rippra_modal_model   model;
+    rippa_config       cfg;
+    rippra_calibration cal;
+    rippra_zonal_mesh  mesh;
+    rippra_modal_model model;
 
     /* Frame dimensions */
     int width, height;
@@ -42,13 +56,13 @@ struct rippra_stream {
     /* Ping-pong frame buffers for DMA-style double buffering */
     double *ping_buffer;
     double *pong_buffer;
-    int     ping_in_use;       /* 0 = ping free, 1 = being captured */
+    int     ping_in_use; /* 0 = ping free, 1 = being captured */
 
     /* Ring buffer */
     ring_entry *ring;
     int         ring_capacity;
-    int         ring_head;     /* read index for processing */
-    int         ring_tail;     /* write index for new frames */
+    int         ring_head; /* read index for processing */
+    int         ring_tail; /* write index for new frames */
 
     /* Result queue (a simple ptr ring for processed results) */
     rippra_stream_result *results;
@@ -60,10 +74,19 @@ struct rippra_stream {
     int64_t next_frame_id;
 
     /* Turbulence window */
-    int turb_nframes;
-    double *dx_history;        /* rolling history for r0/tau0 */
+    int     turb_nframes;
+    double *dx_history; /* rolling history for r0/tau0 */
     double *dy_history;
     int     history_filled;
+
+    /* Slope completion (#90) */
+    PredictiveAOSlopeState slope_state;
+    LSTMInference         *slope_model;
+    int                    slope_lookback;
+    int                   *spot_mask;
+    float                 *slope_scratch;  /* four nspots blocks */
+    double                *interp_scratch; /* two nspots blocks */
+    double                *projection_coeffs;
 
     /* Synchronisation */
 #ifdef _WIN32
@@ -74,7 +97,8 @@ struct rippra_stream {
 };
 
 /* ---- Lock helpers -------------------------------------------------------- */
-static inline void stream_lock(rippra_stream *s) {
+static inline void stream_lock(rippra_stream *s)
+{
 #ifdef _WIN32
     EnterCriticalSection(&s->lock);
 #else
@@ -82,7 +106,8 @@ static inline void stream_lock(rippra_stream *s) {
 #endif
 }
 
-static inline void stream_unlock(rippra_stream *s) {
+static inline void stream_unlock(rippra_stream *s)
+{
 #ifdef _WIN32
     LeaveCriticalSection(&s->lock);
 #else
@@ -91,14 +116,18 @@ static inline void stream_unlock(rippra_stream *s) {
 }
 
 /* ---- Init --------------------------------------------------------------- */
-rippra_stream *rippra_stream_init(const rippa_config *cfg,
-                                   const rippra_calibration *cal,
-                                   const rippra_zonal_mesh *mesh,
-                                   const rippra_modal_model *model,
-                                   int frame_width, int frame_height)
+rippra_stream *rippra_stream_init(const rippa_config *cfg, const rippra_calibration *cal,
+                                  const rippra_zonal_mesh *mesh, const rippra_modal_model *model,
+                                  int frame_width, int frame_height)
 {
-    rippra_stream *s = (rippra_stream *)calloc(1, sizeof(rippra_stream));
+    rippra_stream *s = (rippra_stream *) calloc(1, sizeof(rippra_stream));
     if (!s) return NULL;
+
+#ifdef _WIN32
+    InitializeCriticalSection(&s->lock);
+#else
+    pthread_mutex_init(&s->lock, NULL);
+#endif
 
     /* Copy configuration */
     memcpy(&s->cfg, cfg, sizeof(rippa_config));
@@ -107,48 +136,50 @@ rippra_stream *rippra_stream_init(const rippa_config *cfg,
 
     /* Deep-copy calibration */
     memcpy(&s->cal, cal, sizeof(rippra_calibration));
-    s->cal.subaps = (rippra_subap *)malloc(cal->nspots * sizeof(rippra_subap));
+    s->cal.subaps = (rippra_subap *) malloc(cal->nspots * sizeof(rippra_subap));
     memcpy(s->cal.subaps, cal->subaps, cal->nspots * sizeof(rippra_subap));
 
     /* Deep-copy zonal mesh */
     memcpy(&s->mesh, mesh, sizeof(rippra_zonal_mesh));
-    s->mesh.node_u   = (int *)malloc(mesh->nnodes * sizeof(int));
-    s->mesh.node_v   = (int *)malloc(mesh->nnodes * sizeof(int));
-    s->mesh.G        = (double *)malloc((size_t)2 * cal->nspots * mesh->nnodes * sizeof(double));
-    s->mesh.Gpinv    = (double *)malloc((size_t)mesh->nnodes * 2 * cal->nspots * sizeof(double));
+    s->mesh.node_u = (int *) malloc(mesh->nnodes * sizeof(int));
+    s->mesh.node_v = (int *) malloc(mesh->nnodes * sizeof(int));
+    s->mesh.G      = (double *) malloc((size_t) 2 * cal->nspots * mesh->nnodes * sizeof(double));
+    s->mesh.Gpinv  = (double *) malloc((size_t) mesh->nnodes * 2 * cal->nspots * sizeof(double));
     memcpy(s->mesh.node_u, mesh->node_u, mesh->nnodes * sizeof(int));
     memcpy(s->mesh.node_v, mesh->node_v, mesh->nnodes * sizeof(int));
-    memcpy(s->mesh.G,     mesh->G,     (size_t)2 * cal->nspots * mesh->nnodes * sizeof(double));
-    memcpy(s->mesh.Gpinv, mesh->Gpinv, (size_t)mesh->nnodes * 2 * cal->nspots * sizeof(double));
+    memcpy(s->mesh.G, mesh->G, (size_t) 2 * cal->nspots * mesh->nnodes * sizeof(double));
+    memcpy(s->mesh.Gpinv, mesh->Gpinv, (size_t) mesh->nnodes * 2 * cal->nspots * sizeof(double));
 
     /* Deep-copy modal model */
     memcpy(&s->model, model, sizeof(rippra_modal_model));
-    s->model.mode_j = (int *)malloc(model->nmodes * sizeof(int));
-    s->model.mode_n = (int *)malloc(model->nmodes * sizeof(int));
-    s->model.mode_m = (int *)malloc(model->nmodes * sizeof(int));
-    s->model.Zprime     = (double *)malloc((size_t)2 * cal->nspots * model->nmodes * sizeof(double));
-    s->model.Zprime_pinv= (double *)malloc((size_t)model->nmodes * 2 * cal->nspots * sizeof(double));
+    s->model.mode_j = (int *) malloc(model->nmodes * sizeof(int));
+    s->model.mode_n = (int *) malloc(model->nmodes * sizeof(int));
+    s->model.mode_m = (int *) malloc(model->nmodes * sizeof(int));
+    s->model.Zprime = (double *) malloc((size_t) 2 * cal->nspots * model->nmodes * sizeof(double));
+    s->model.Zprime_pinv =
+        (double *) malloc((size_t) model->nmodes * 2 * cal->nspots * sizeof(double));
     memcpy(s->model.mode_j, model->mode_j, model->nmodes * sizeof(int));
     memcpy(s->model.mode_n, model->mode_n, model->nmodes * sizeof(int));
     memcpy(s->model.mode_m, model->mode_m, model->nmodes * sizeof(int));
-    memcpy(s->model.Zprime,      model->Zprime,      (size_t)2 * cal->nspots * model->nmodes * sizeof(double));
-    memcpy(s->model.Zprime_pinv, model->Zprime_pinv, (size_t)model->nmodes * 2 * cal->nspots * sizeof(double));
+    memcpy(s->model.Zprime, model->Zprime,
+           (size_t) 2 * cal->nspots * model->nmodes * sizeof(double));
+    memcpy(s->model.Zprime_pinv, model->Zprime_pinv,
+           (size_t) model->nmodes * 2 * cal->nspots * sizeof(double));
 
     /* Double buffers */
-    size_t frame_sz = (size_t)frame_width * frame_height;
-    s->ping_buffer = (double *)calloc(frame_sz, sizeof(double));
-    s->pong_buffer = (double *)calloc(frame_sz, sizeof(double));
+    size_t frame_sz = (size_t) frame_width * frame_height;
+    s->ping_buffer  = (double *) calloc(frame_sz, sizeof(double));
+    s->pong_buffer  = (double *) calloc(frame_sz, sizeof(double));
 
     /* Ring buffer */
     s->ring_capacity = RIPPRA_STREAM_MAX_FRAMES;
-    s->ring = (ring_entry *)calloc(s->ring_capacity, sizeof(ring_entry));
-    s->ring_head = 0;
-    s->ring_tail = 0;
+    s->ring          = (ring_entry *) calloc(s->ring_capacity, sizeof(ring_entry));
+    s->ring_head     = 0;
+    s->ring_tail     = 0;
 
     /* Result queue */
     s->results_capacity = RIPPRA_STREAM_MAX_FRAMES;
-    s->results = (rippra_stream_result *)calloc(s->results_capacity,
-                                                  sizeof(rippra_stream_result));
+    s->results = (rippra_stream_result *) calloc(s->results_capacity, sizeof(rippra_stream_result));
     s->results_head = 0;
     s->results_tail = 0;
 
@@ -157,31 +188,37 @@ rippra_stream *rippra_stream_init(const rippa_config *cfg,
     int nnodes = mesh->nnodes;
     int nmodes = model->nmodes;
     for (int i = 0; i < s->results_capacity; ++i) {
-        s->results[i].cx = (double *)calloc(nspots, sizeof(double));
-        s->results[i].cy = (double *)calloc(nspots, sizeof(double));
-        s->results[i].dx = (double *)calloc(nspots, sizeof(double));
-        s->results[i].dy = (double *)calloc(nspots, sizeof(double));
-        s->results[i].W  = (double *)calloc(nnodes, sizeof(double));
-        s->results[i].zernike_coeffs = (double *)calloc(nmodes, sizeof(double));
-        s->results[i].dm_commands     = (double *)calloc(nnodes, sizeof(double));
-        s->results[i].nspots = nspots;
-        s->results[i].nnodes = nnodes;
-        s->results[i].nmodes = nmodes;
+        s->results[i].cx             = (double *) calloc(nspots, sizeof(double));
+        s->results[i].cy             = (double *) calloc(nspots, sizeof(double));
+        s->results[i].dx             = (double *) calloc(nspots, sizeof(double));
+        s->results[i].dy             = (double *) calloc(nspots, sizeof(double));
+        s->results[i].W              = (double *) calloc(nnodes, sizeof(double));
+        s->results[i].zernike_coeffs = (double *) calloc(nmodes, sizeof(double));
+        s->results[i].dm_commands    = (double *) calloc(nnodes, sizeof(double));
+        s->results[i].nspots         = nspots;
+        s->results[i].nnodes         = nnodes;
+        s->results[i].nmodes         = nmodes;
     }
 
     /* Turbulence history */
-    s->turb_nframes = 100;
-    s->dx_history = (double *)calloc((size_t)s->turb_nframes * nspots, sizeof(double));
-    s->dy_history = (double *)calloc((size_t)s->turb_nframes * nspots, sizeof(double));
+    s->turb_nframes   = 100;
+    s->dx_history     = (double *) calloc((size_t) s->turb_nframes * nspots, sizeof(double));
+    s->dy_history     = (double *) calloc((size_t) s->turb_nframes * nspots, sizeof(double));
     s->history_filled = 0;
 
-    s->next_frame_id = 1;
+    /* Slope completion state */
+    s->spot_mask         = (int *) calloc(nspots, sizeof(int));
+    s->slope_scratch     = (float *) calloc((size_t) 4 * nspots, sizeof(float));
+    s->interp_scratch    = (double *) calloc((size_t) 2 * nspots, sizeof(double));
+    s->projection_coeffs = (double *) calloc(nmodes, sizeof(double));
+    if (!s->spot_mask || !s->slope_scratch || !s->interp_scratch || !s->projection_coeffs) {
+        rippra_stream_shutdown(s);
+        return NULL;
+    }
+    s->slope_lookback = SLOPE_ROWS;
+    predictive_ao_slope_init(&s->slope_state, nspots, s->slope_lookback);
 
-#ifdef _WIN32
-    InitializeCriticalSection(&s->lock);
-#else
-    pthread_mutex_init(&s->lock, NULL);
-#endif
+    s->next_frame_id = 1;
 
     return s;
 }
@@ -214,6 +251,17 @@ void rippra_stream_shutdown(rippra_stream *s)
     free(s->dx_history);
     free(s->dy_history);
 
+    /* Release slope-completion model if loaded */
+    if (s->slope_model) {
+        predictive_ao_unload(s->slope_model);
+        s->slope_model = NULL;
+    }
+    predictive_ao_slope_free(&s->slope_state);
+    free(s->spot_mask);
+    free(s->slope_scratch);
+    free(s->interp_scratch);
+    free(s->projection_coeffs);
+
     rippa_calibration_free(&s->cal);
     rippra_zonal_free(&s->mesh);
     rippra_modal_free(&s->model);
@@ -228,8 +276,7 @@ void rippra_stream_shutdown(rippra_stream *s)
 }
 
 /* ---- Enqueue (producer) -------------------------------------------------- */
-int64_t rippra_stream_enqueue(rippra_stream *s,
-                               const double *frame, int w, int h)
+int64_t rippra_stream_enqueue(rippra_stream *s, const double *frame, int w, int h)
 {
     stream_lock(s);
 
@@ -241,15 +288,15 @@ int64_t rippra_stream_enqueue(rippra_stream *s,
 
     ring_entry *e = &s->ring[s->ring_tail];
     if (!e->frame) {
-        e->frame = (double *)malloc((size_t)w * h * sizeof(double));
-        e->width = w;
+        e->frame  = (double *) malloc((size_t) w * h * sizeof(double));
+        e->width  = w;
         e->height = h;
     }
-    memcpy(e->frame, frame, (size_t)w * h * sizeof(double));
-    e->frame_id    = s->next_frame_id++;
+    memcpy(e->frame, frame, (size_t) w * h * sizeof(double));
+    e->frame_id     = s->next_frame_id++;
     e->timestamp_ms = 0.0; /* caller can set via clock */
-    e->occupied    = 1;
-    e->processed   = 0;
+    e->occupied     = 1;
+    e->processed    = 0;
 
     s->ring_tail = next_tail;
     stream_unlock(s);
@@ -273,16 +320,19 @@ int rippra_stream_ready(rippra_stream *s)
     return n;
 }
 
-/* Helper for nearest-neighbor spatial interpolation of occluded/lost spot displacements in stream */
-static void stream_interpolate_lost_spots(const double *dx, const double *dy,
-                                          const int *mask, int nspots,
-                                          const rippra_calibration *cal,
-                                          double *out_dx, double *out_dy)
+/* Helper for nearest-neighbor spatial interpolation of occluded/lost spot displacements in stream
+ */
+static void stream_interpolate_lost_spots(const double *dx, const double *dy, const int *mask,
+                                          int nspots, const rippra_calibration *cal, double *out_dx,
+                                          double *out_dy)
 {
     int i, j;
     int has_invalid = 0;
     for (i = 0; i < nspots; ++i) {
-        if (mask[i] == 0) { has_invalid = 1; break; }
+        if (mask[i] == 0) {
+            has_invalid = 1;
+            break;
+        }
     }
     if (!has_invalid) {
         memcpy(out_dx, dx, nspots * sizeof(double));
@@ -295,7 +345,7 @@ static void stream_interpolate_lost_spots(const double *dx, const double *dy,
             out_dy[i] = dy[i];
         } else {
             double min_d2 = 1e20;
-            int best_j = -1;
+            int    best_j = -1;
             for (j = 0; j < nspots; ++j) {
                 if (mask[j]) {
                     double dist2 = pow(cal->subaps[i].ref_cx - cal->subaps[j].ref_cx, 2) +
@@ -336,72 +386,84 @@ int rippra_stream_process(rippra_stream *s)
     int nspots = s->cal.nspots;
 
     /* Prepare output slot */
-    int rslot = s->results_tail;
-    rippra_stream_result *r = &s->results[rslot];
-    r->frame_id    = e->frame_id;
-    r->timestamp_ms = e->timestamp_ms;
-    r->nspots = nspots;
-    r->nnodes = s->mesh.nnodes;
-    r->nmodes = s->model.nmodes;
+    int                   rslot = s->results_tail;
+    rippra_stream_result *r     = &s->results[rslot];
+    r->frame_id                 = e->frame_id;
+    r->timestamp_ms             = e->timestamp_ms;
+    r->nspots                   = nspots;
+    r->nnodes                   = s->mesh.nnodes;
+    r->nmodes                   = s->model.nmodes;
 
     /* Step 1: centroiding */
-    rippa_compute_centroids(e->frame, e->width, e->height,
-                            &s->cal, &s->cfg,
-                            r->cx, r->cy);
+    rippa_compute_centroids(e->frame, e->width, e->height, &s->cal, &s->cfg, r->cx, r->cy);
 
-    /* Step 2: deltas and mask interpolation */
-    int *mask = (int*)malloc(nspots * sizeof(int));
-    if (mask) {
-        rippa_compute_deltas(r->cx, r->cy, &s->cal, nspots, r->dx, r->dy, mask);
-        double *tmp_dx = (double*)malloc(nspots * sizeof(double));
-        double *tmp_dy = (double*)malloc(nspots * sizeof(double));
-        if (tmp_dx && tmp_dy) {
-            stream_interpolate_lost_spots(r->dx, r->dy, mask, nspots, &s->cal, tmp_dx, tmp_dy);
-            memcpy(r->dx, tmp_dx, nspots * sizeof(double));
-            memcpy(r->dy, tmp_dy, nspots * sizeof(double));
-        }
-        free(tmp_dx); free(tmp_dy);
-        free(mask);
-    } else {
-        rippa_compute_deltas(r->cx, r->cy, &s->cal, nspots, r->dx, r->dy, NULL);
+    /* Keep raw validity for history; interpolate every missing spot before reconstruction. */
+    int *mask = s->spot_mask;
+    rippa_compute_deltas(r->cx, r->cy, &s->cal, nspots, r->dx, r->dy, mask);
+    int    quality = stream_completion_policy(mask, nspots);
+    float *fdx = s->slope_scratch, *fdy = fdx + nspots;
+    float *out_dx = fdy + nspots, *out_dy = out_dx + nspots;
+    for (int i = 0; i < nspots; ++i) {
+        fdx[i] = (float) r->dx[i];
+        fdy[i] = (float) r->dy[i];
     }
+    stream_interpolate_lost_spots(r->dx, r->dy, mask, nspots, &s->cal, s->interp_scratch,
+                                  s->interp_scratch + nspots);
+    memcpy(r->dx, s->interp_scratch, nspots * sizeof(double));
+    memcpy(r->dy, s->interp_scratch + nspots, nspots * sizeof(double));
+    if (quality == STREAM_DEGRADED && s->slope_model) {
+        int rc = predictive_ao_complete_slopes(s->slope_model, &s->slope_state, fdx, fdy, mask,
+                                               nspots, out_dx, out_dy);
+        if (rc == 0) {
+            for (int i = 0; i < nspots; ++i) {
+                if (!mask[i] && isfinite(out_dx[i]) && isfinite(out_dy[i])) {
+                    r->dx[i] = out_dx[i];
+                    r->dy[i] = out_dy[i];
+                }
+            }
+            stream_constrain_slopes(s, r->dx, r->dy, mask, nspots);
+        }
+    } else {
+        predictive_ao_slope_push(&s->slope_state, fdx, fdy, mask, nspots);
+    }
+    if (quality == STREAM_LOST) predictive_ao_slope_init(&s->slope_state, nspots, SLOPE_ROWS);
 
     /* Step 3: zonal reconstruction */
     rippra_zonal_reconstruct(&s->mesh, r->dx, r->dy, &s->cfg, r->W);
 
     /* Step 4: modal reconstruction */
-    rippra_modal_reconstruct(&s->model, r->dx, r->dy, &s->cfg,
-                             r->zernike_coeffs);
+    rippra_modal_reconstruct(&s->model, r->dx, r->dy, &s->cfg, r->zernike_coeffs);
 
     /* Step 5: turbulence (rolling window) */
     {
-        int idx = (int)((e->frame_id - 1) % s->turb_nframes);
-        memcpy(&s->dx_history[(size_t)idx * nspots], r->dx,
-               nspots * sizeof(double));
-        memcpy(&s->dy_history[(size_t)idx * nspots], r->dy,
-               nspots * sizeof(double));
+        int idx = (int) ((e->frame_id - 1) % s->turb_nframes);
+        memcpy(&s->dx_history[(size_t) idx * nspots], r->dx, nspots * sizeof(double));
+        memcpy(&s->dy_history[(size_t) idx * nspots], r->dy, nspots * sizeof(double));
         if (idx == s->turb_nframes - 1) s->history_filled = 1;
 
         if (s->history_filled) {
-            r->r0 = rippra_compute_r0_impl(s->dx_history, s->dy_history,
-                                       s->turb_nframes, nspots, &s->cfg);
-            r->tau0 = rippra_compute_tau0_impl(s->dx_history, s->dy_history,
-                                           s->turb_nframes, nspots, 1000.0);
+            r->r0   = rippra_compute_r0_impl(s->dx_history, s->dy_history, s->turb_nframes, nspots,
+                                             &s->cfg);
+            r->tau0 = rippra_compute_tau0_impl(s->dx_history, s->dy_history, s->turb_nframes,
+                                               nspots, 1000.0);
         } else {
-            r->r0 = 0.0;
+            r->r0   = 0.0;
             r->tau0 = 0.0;
         }
     }
 
-    /* Step 6: DM command map */
-    if (rippra_dm_map_ex_impl(r->W, s->mesh.nnodes, &s->mesh, &s->cfg,
-                              r->dm_commands, &r->dm_status) != 0) {
+    /* LOST frames explicitly park through the upstream DM safety layer. */
+    if (quality == STREAM_LOST) {
+        rippra_dm_park_impl(r->dm_commands, s->mesh.nnodes);
+        r->dm_status = RIPPRA_DM_PARKED;
+    } else if (rippra_dm_map_ex_impl(r->W, s->mesh.nnodes, &s->mesh, &s->cfg, r->dm_commands,
+                                     &r->dm_status) != 0) {
         rippra_dm_park_impl(r->dm_commands, s->mesh.nnodes);
         r->dm_status = RIPPRA_DM_ERROR;
     }
 
     /* Mark ring entry as processed */
-    e->occupied = 0;
+    e->occupied  = 0;
     s->ring_head = (s->ring_head + 1) % s->ring_capacity;
 
     /* Advance result tail */
@@ -422,22 +484,22 @@ const rippra_stream_result *rippra_stream_dequeue(rippra_stream *s)
     }
 
     const rippra_stream_result *r = &s->results[s->results_head];
-    s->results_head = (s->results_head + 1) % s->results_capacity;
+    s->results_head               = (s->results_head + 1) % s->results_capacity;
 
     stream_unlock(s);
     return r;
 }
 
 /* ---- Convenience: process one frame synchronously ------------------------ */
-const rippra_stream_result *rippra_stream_process_one(rippra_stream *s,
-                                                       const double *frame,
-                                                       int w, int h)
+const rippra_stream_result *rippra_stream_process_one(rippra_stream *s, const double *frame, int w,
+                                                      int h)
 {
     int64_t fid = rippra_stream_enqueue(s, frame, w, h);
     if (fid < 0) return NULL;
 
     /* Wait until result is ready (busy-poll) */
-    while (rippra_stream_process(s) != 0) { /* spin */ }
+    while (rippra_stream_process(s) != 0) { /* spin */
+    }
 
     const rippra_stream_result *r = NULL;
     do {
@@ -455,9 +517,61 @@ void rippra_stream_set_turbulence_window(rippra_stream *s, int nframes)
     int nspots = s->cal.nspots;
     free(s->dx_history);
     free(s->dy_history);
-    s->turb_nframes = nframes;
-    s->dx_history = (double *)calloc((size_t)nframes * nspots, sizeof(double));
-    s->dy_history = (double *)calloc((size_t)nframes * nspots, sizeof(double));
+    s->turb_nframes   = nframes;
+    s->dx_history     = (double *) calloc((size_t) nframes * nspots, sizeof(double));
+    s->dy_history     = (double *) calloc((size_t) nframes * nspots, sizeof(double));
     s->history_filled = 0;
     stream_unlock(s);
+}
+
+/* ---- Dynamic Signal Routing (#93) + AI fallback (#90) -------------------- */
+
+void rippra_stream_set_slope_model(rippra_stream *s, const char *onnx_path)
+{
+    if (!s || !onnx_path) return;
+    stream_lock(s);
+    if (s->slope_model) {
+        predictive_ao_unload(s->slope_model);
+        s->slope_model = NULL;
+    }
+    s->slope_model = predictive_ao_load_model(onnx_path);
+    if (s->slope_model) {
+        predictive_ao_model_set_geometry(s->slope_model, s->cal.nspots, s->slope_lookback);
+    }
+    stream_unlock(s);
+}
+
+/*
+ * Default quality gate: classify frame based on fraction of valid spots.
+ *   >= 80% valid  -> OK
+ *   20%-80% valid -> DEGRADED (use AI completion)
+ *   <  20% valid  -> LOST (park DM / hard fallback)
+ */
+static int stream_completion_policy(const int *mask, int nspots)
+{
+    if (!mask || nspots <= 0) return STREAM_LOST;
+    int valid = 0;
+    for (int i = 0; i < nspots; ++i)
+        if (mask[i]) valid++;
+    double frac = (double) valid / nspots;
+    return frac >= 0.8 ? STREAM_OK : (frac >= 0.2 ? STREAM_DEGRADED : STREAM_LOST);
+}
+
+/*
+ * Apply physical safety constraints to completed slopes:
+ *   1) Zernike projection onto the modal derivative basis
+ *   2) Per-spot stroke clamp to +/- pitch_px/2
+ */
+static void stream_constrain_slopes(rippra_stream *s, double *dx, double *dy, const int *mask,
+                                    int nspots)
+{
+    rippra_modal_project_missing(&s->model, &s->cfg, mask, dx, dy, s->projection_coeffs);
+    double pitch_px = s->cal.pitch_px;
+    if (pitch_px <= 0.0) pitch_px = s->cfg.pitch / s->cfg.camera_pixsize;
+    double limit = pitch_px * 0.5;
+    for (int i = 0; i < nspots; ++i) {
+        if (mask[i]) continue;
+        dx[i] = fmax(-limit, fmin(limit, dx[i]));
+        dy[i] = fmax(-limit, fmin(limit, dy[i]));
+    }
 }

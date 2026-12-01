@@ -194,6 +194,40 @@ jobs:
         working-directory: rippra
         run: python tests/test_split_leakage.py
 
+      - name: Run slope completion validation
+        working-directory: rippra
+        run: python ml/test_slope_completion.py
+
+  # Compile and exercise the C ONNX path, including rejected contracts.
+  slope-onnx:
+    name: C ONNX completion integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Install dependencies and official ONNX Runtime SDK
+        run: |
+          pip install numpy onnx
+          curl --fail --location https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg --output /tmp/ort.zip
+          unzip -q /tmp/ort.zip -d /tmp/ort
+          mkdir -p /tmp/ort-sdk/include /tmp/ort-sdk/lib
+          cp /tmp/ort/build/native/include/*.h /tmp/ort-sdk/include/
+          cp /tmp/ort/runtimes/linux-x64/native/libonnxruntime.so /tmp/ort-sdk/lib/
+          ln -s libonnxruntime.so /tmp/ort-sdk/lib/libonnxruntime.so.1
+      - name: Build with ONNX Runtime and sanitizers
+        run: |
+          cmake -B build-onnx -S . -DRIPRA_ONNXRT_ROOT=/tmp/ort-sdk -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-onnx --target test_slope_onnx test_slope_completion -j2
+      - name: Test completion contracts and buffer boundaries
+        env:
+          LD_LIBRARY_PATH: /tmp/ort-sdk/lib
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          ./build-onnx/test_slope_completion
+          python rippra/ml/test_slope_onnx.py --executable ./build-onnx/test_slope_onnx
+
   # ─── CUDA Build ───────────────────────────────────────
   cuda:
     name: CUDA Build Check

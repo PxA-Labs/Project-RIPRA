@@ -38,3 +38,11 @@ visualizations/logo_option_*.png
 # Scratch / working notes
 scratch/
 rippra/scratch/
+
+# Local credentials, training jobs, and unverified completion artifacts
+kaggle_kernel/
+kaggle.json
+rippra/onnx_models/slope_completion_lstm.onnx
+
+.venv-review/
+build-review/

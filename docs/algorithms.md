@@ -22,7 +22,8 @@ motivation, key formulas, and links to C source lines.
 12. [Linear Algebra Utilities](#12-linear-algebra-utilities)
 13. [Synthetic Data Generation](#13-synthetic-data-generation)
 14. [Architecture Choice Justification](#14-architecture-choice-justification)
-15. [References](#15-references)
+15. [Slope-Domain Sequence Completion (AI Fallback)](#15-slope-domain-sequence-completion-ai-fallback)
+16. [References](#16-references)
 
 ---
 
@@ -747,40 +748,201 @@ inference latency at frame rate, breaking the real-time requirement.
 
 ---
 
-## 15. References
+## 15. Slope-Domain Sequence Completion (AI Fallback)
 
-1. **Noll, R. J.** (1976). "Zernike polynomials and atmospheric turbulence."
-   *J. Opt. Soc. Am.*, 66(3), 207–211.
-   — Zernike ordering, Kolmogorov modal variances.
+When the frame-quality gate ([stream.h](../../rippra/include/rippra/stream.h))
+classifies a frame as **DEGRADED** (20–80% of spots valid), the pipeline
+invokes an LSTM-based slope completion model to reconstruct the missing
+sub-aperture slopes from temporal context before passing them to the
+zonal/modal reconstructors.
 
-2. **Fried, D. L.** (1965). "Statistics of a Geometric Representation of
-   Wavefront Distortion." *J. Opt. Soc. Am.*, 55(11), 1427–1435.
-   — Fried parameter r₀, differential tilt variance.
+### 15.1 Data Model
 
-3. **Sasiela, R. J.** (1994). *Electromagnetic Wave Propagation in
-   Turbulence*. Springer.
-   — r₀ from differential image motion.
+The per-spot slope vector at frame *t* is:
 
-4. **Roddier, F.** (1999). *Adaptive Optics in Astronomy*. Cambridge.
-   — Shack-Hartmann wavefront sensing, zonal/modal reconstruction,
-   closed-loop AO control.
+```
+s_t = [Δx₁, Δy₁, …, Δxₙ, Δyₙ]ᵀ ∈ ℝ^{2N}
+```
 
-5. **Golub, G. H. & Van Loan, C. F.** (2013). *Matrix Computations* (4th ed.).
-   Johns Hopkins.
-   — SVD, pseudo-inverse, LU decomposition, Jacobi methods.
+where *N* = `cal->nspots` (137 for the synthetic grid). The observation
+mask is `m_t ∈ {0,1}^{2N}` with `m_t[k] = 1` for a valid spot, already
+produced by `rippa_compute_deltas()` ([centroid.h](../../rippra/include/rippra/centroid.h)).
 
-6. **Thomas, S. et al.** (2006). "Comparison of centroid computation
-   algorithms in a Shack-Hartmann sensor." *MNRAS*, 371(1), 323–336.
-   — TCoG performance analysis.
+The masked observation is:
 
-7. **Kogbetliantz, E.** (1955). "Solution of linear equations by
-   orthogonalization." *Numerische Mathematik*, 7(1), 39–55.
-   — One-sided Jacobi SVD.
+```
+s̃_t = m_t ⊙ s_t   (elementwise / Hadamard product)
+```
 
-8. **Tay, Y., Dehghani, M., Bahri, D. & Metzler, D.** (2020). "Efficient
-   Transformers: A Survey." *arXiv:2009.06732*.
-   — Attention scaling vs. sequence length.
+### 15.2 Latent State-Space Model
 
----
+Slope dynamics are modelled as a latent linear-Gaussian AR(1) process
+(consistent with the Kolmogorov + Taylor frozen-flow AR(1) generator in
+[synthetic_shwfs.py](../../rippra/ml/synthetic_shwfs.py)):
 
-*Last updated: 2026-07-08*
+```
+z_t = A z_{t-1} + η_t,   η_t ~ N(0, Q)     (process noise)
+s_t = C z_t + ε_t,       ε_t ~ N(0, R)     (measurement noise)
+```
+
+Under linear-Gaussian assumptions the exact solution is a Kalman filter.
+However, real turbulence is nonlinear in the latent dynamics and the
+masking pattern is structured (spatially contiguous fog banks), so we
+use a neural amortized posterior instead.
+
+### 15.3 LSTM Amortized Posterior
+
+A recurrent encoder (`SlopeCompletionLSTM` in
+[sequence_models.py](../../rippra/ml/sequence_models.py)) amortizes the
+filtering distribution:
+
+```
+h_t = f_θ(h_{t-1}, s̃_t, m_t)
+ŝ_t = g_θ(h_t, m_t)
+```
+
+| Property | Value |
+|---|---|
+| Input per time step | `[s̃_t ∥ m_t]` → `4N` floats |
+| Context window | `L` past frames + current partial → `[L+1, 4N]` |
+| Hidden dimension | 128 |
+| Layers | 2 (LSTM) |
+| Output | `ŝ_t ∈ ℝ^{2N}` — complete slope vector |
+| Prior | Persistence (last-frame observed slopes) + learned residual |
+
+Mask-conditioning is built into the input: the model learns where it
+is allowed to be uncertain and propagates that through the recurrence.
+
+### 15.4 Loss Function
+
+**Masked reconstruction loss** (primary):
+
+```
+L_rec = [Σ_k (1-m_t[k]) · (ŝ_t[k] - s_t[k])²] / [Σ_k (1-m_t[k])]
+```
+
+Only missing entries contribute to the gradient; valid entries have
+zero gradient through `(1 - m_t[k]) = 0`.
+
+**Zernike-consistency regularizer** (enforces physical plausibility):
+
+```
+a_t = (Z′)⁺ ŝ_t          (pseudo-inverse, rcond = 1e-4)
+ŝ_t^Z = Z′ a_t
+L_zern = ||ŝ_t - ŝ_t^Z||²
+```
+
+This penalizes slope fields that cannot arise from a smooth Zernike
+expansion. The `ZernikeConsistencyLoss` module in
+[train_sequence.py](../../rippra/ml/train_sequence.py) registers `Z′`
+and `(Z′)⁺` as buffers.
+
+**Output magnitude regularizer** (a small L2 penalty, not temporal smoothness):
+
+```
+L_tem = ||ŝ_t||² × 1e-6
+```
+
+**Total loss**:
+
+```
+L(θ) = L_rec + λ_zern · L_zern + λ_tem · L_tem
+```
+
+Default hyperparameters: `λ_zern = 1e-2`, `λ_tem = 1e-1`.
+
+### 15.5 Physical Constraints and Stream Integration
+
+After successful AI completion, `rippra_modal_project_missing()` uses the same
+radian convention as `rippra_modal_reconstruct()`. Derivatives convert back to
+pixels with `wavelength * flength / (2*pi * camera_pixsize)`. Projection and
+pitch/2 displacement bounds apply only to missing entries; measured slopes stay
+unchanged. Completion scratch buffers are allocated at stream initialization.
+
+Every frame interpolates missing observations by centroid distance. A private
+completion policy optionally improves DEGRADED frames (20%-80% valid) using AI.
+LOST frames (<20% valid) explicitly call the upstream DM park function and reset
+history. This PR exposes no competing public quality enum or callback.
+Integration with #105's fallback hook awaits that gate landing upstream.
+
+### 15.6 Evaluation and Deployment Status
+
+Completion accuracy and latency have not been established on held-out physical
+sequences. Toy-data scores are not evidence for deployment. The unverified
+completion binary is excluded from git; existing wavefront binaries retain their
+original weights and tensor shapes.
+
+The shared contract is `include/rippra/slope_contract.h`: 10 past frames plus
+current, 11 total rows, `[dx*m, dy*m, mask_x, mask_y]`, with 1 meaning valid.
+The exporter writes version, history, geometry and layout to ONNX metadata.
+C completion checks those values and tensor dimensions before inference.
+Missing, incompatible or failing models leave spatial interpolation active.
+
+Generate physical data explicitly with `--masking mixed` (default: `none`).
+Mask randomness uses a separate RNG and preserves clean slopes for a fixed seed.
+Patterns persist for `--mask_hold_frames` frames (default 10).
+Train at least three seeds with a fixed `--split_seed`; training rejects empty
+validation/test splits and saves only improved validation checkpoints. Run
+`ml/evaluate_slope_completion.py --dataset ... --centroids ... --checkpoints
+seed1.pt seed2.pt seed3.pt --output evaluation.json` to report masked RMSE mean
+and sample standard deviation against centroid-distance spatial interpolation,
+temporal hold and zero prediction. Evaluation checks the dataset hash and
+reproduces the disjoint held-out split. Measure latency separately on the target
+hardware; unit tests impose no wall-clock threshold.
+
+Credentials belong in environment variables or platform secret storage.
+The exposed Kaggle token must be revoked in Kaggle account settings; removing
+scripts cannot revoke a token present in public history.
+
+Export only completion with `ml/export_slope_completion.py --checkpoint ...
+--output .../slope_completion_lstm.onnx`. The ONNX metadata records the training
+script, source commit, seed, dataset SHA-256, split seed, and input contract.
+Keep the resulting binary and its evaluation report as release artifacts; no
+completion model is shipped or enabled by default in this repository.
+
+To prepare a Kaggle-only experiment, run `python tools/prepare_kaggle_training.py`
+from the repository root. This packages an explicit source snapshot into
+`build-review/kaggle-training/ripra_review_training.ipynb`; it performs no
+training locally. Import the notebook into a private Kaggle notebook and select
+a GPU accelerator. The notebook refuses to run outside Kaggle or without CUDA.
+Its defaults are 100,000 physical frames, 50 epochs, and seeds 42, 43, and 44,
+with a fixed sequence split. Production C calibration generates the reference
+centroids. No API keys, private dataset IDs, or unpinned clones are needed.
+
+Keep the source manifest, resolved dependency versions, epoch histories,
+validation-selected checkpoints, ONNX exports, and evaluation JSON together.
+These experiment settings are not performance results. The source manifest hash
+identifies the exact packaged working tree even before its changes are committed.
+
+ONNX/PyTorch parity uses a fixed absolute tolerance of 0.0001 pixels. Export uses
+a float64 computation core with float32 inputs and outputs, recorded as
+`float64_core_float32_io_v1` in metadata. The deployment reference runs the same
+precision-defined equations. Legacy LSTM export explicitly unrolls its gates
+instead of relying on different fused recurrent kernels. Reports include the
+maximum absolute difference and RMS difference over every held-out output;
+nonfinite values, incorrect shapes, provenance mismatches, and errors above the
+absolute bound still fail. Both runtimes are scored independently.
+
+`tools/prepare_kaggle_improvement.py` packages the normalized spatial-residual
+model. Its initial prediction equals centroid-distance nearest-neighbour
+interpolation; training learns corrections while preserving measured slopes.
+Normalization is fitted only on training target frames. Each of three seeds
+trains for 50 epochs on Kaggle GPU, and the best validation checkpoint must beat
+the spatial baseline by at least 2% before any final test is generated. Locked
+checkpoint hashes precede generation of 20 fresh physical sequences. The
+original test split is excluded from optimization and model selection.
+
+`tools/prepare_kaggle_c_verification.py` packages an additional Kaggle CPU check
+of the completed run. It verifies source and checkpoint hashes, then compares
+the actual C history-buffer/ONNX Runtime path with the deployment reference on
+three frames per seed at the same 0.0001-pixel bound. It performs no training.
+
+`tools/prepare_kaggle_evaluation.py` prepares an evaluation-only recovery job
+for saved checkpoints. It never invokes training, verifies the original source
+and artifact hashes, and runs inference on Kaggle. Failed notebooks may require
+their retained outputs to be preserved as a private dataset before Kaggle can
+mount them as evaluation inputs.
+Recovery uses the explicit `--report_only` diagnostic mode: parity failures
+remain visible in JSON and logs, while the notebook finishes writing its report.
+The ordinary evaluator still exits with failure for parity violations. Neither
+mode approves a model for deployment or asserts that it beats a baseline.
