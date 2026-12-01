@@ -12,7 +12,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ONNX_DIR = os.path.join(BASE, "onnx_models")
 
 # export_onnx.py only exports MLP and CNN (LSTM exported separately)
-model_files = ["wavefront_mlp.onnx", "wavefront_cnn.onnx"]
+model_files = ["wavefront_mlp.onnx", "wavefront_cnn.onnx", "wavefront_lstm.onnx"]
 all_ok = True
 
 for fname in model_files:

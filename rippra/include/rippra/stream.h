@@ -26,34 +26,35 @@ extern "C" {
 #endif
 
 /* ---- Constants ----------------------------------------------------------- */
-#define RIPPRA_STREAM_MAX_FRAMES 256   /* circular buffer capacity */
-#define RIPPRA_STREAM_NUM_BUFS     2   /* ping-pong frame buffers   */
+#define RIPPRA_STREAM_MAX_FRAMES 256 /* circular buffer capacity */
+#define RIPPRA_STREAM_NUM_BUFS 2     /* ping-pong frame buffers   */
 
 /* ---- Per-frame result ---------------------------------------------------- */
-typedef struct {
-    int64_t  frame_id;
-    double   timestamp_ms;       /* wall clock at capture             */
+typedef struct
+{
+    int64_t frame_id;
+    double  timestamp_ms; /* wall clock at capture             */
 
     /* centroid data (host, heap) */
-    double  *cx, *cy;
-    double  *dx, *dy;
-    int      nspots;
+    double *cx, *cy;
+    double *dx, *dy;
+    int     nspots;
 
     /* zonal reconstruction */
-    double  *W;                  /* phase heights (nnodes)           */
-    int      nnodes;
+    double *W; /* phase heights (nnodes)           */
+    int     nnodes;
 
     /* modal reconstruction */
-    double  *zernike_coeffs;     /* Zernike coefficients (nmodes)    */
-    int      nmodes;
+    double *zernike_coeffs; /* Zernike coefficients (nmodes)    */
+    int     nmodes;
 
     /* turbulence metrics (estimated over a window) */
-    double   r0;                 /* Fried parameter (m)              */
-    double   tau0;               /* coherence time (s)               */
+    double r0;   /* Fried parameter (m)              */
+    double tau0; /* coherence time (s)               */
 
     /* DM command map */
-    double  *dm_commands;        /* actuator strokes (nnodes)        */
-    int      dm_status;          /* RIPPRA_DM_OK/SATURATED/PARKED/ERROR */
+    double *dm_commands; /* actuator strokes (nnodes)        */
+    int     dm_status;   /* RIPPRA_DM_OK/SATURATED/PARKED/ERROR */
 } rippra_stream_result;
 
 /* ---- Pipeline handle ----------------------------------------------------- */
@@ -69,11 +70,9 @@ typedef struct rippra_stream rippra_stream;
  *   frame_width, frame_height - frame dimensions in pixels
  * Returns NULL on allocation failure.
  */
-rippra_stream *rippra_stream_init(const rippa_config *cfg,
-                                   const rippra_calibration *cal,
-                                   const rippra_zonal_mesh *mesh,
-                                   const rippra_modal_model *model,
-                                   int frame_width, int frame_height);
+rippra_stream *rippra_stream_init(const rippa_config *cfg, const rippra_calibration *cal,
+                                  const rippra_zonal_mesh *mesh, const rippra_modal_model *model,
+                                  int frame_width, int frame_height);
 
 /* Shut down the pipeline, free all resources. Blocks until processing done. */
 void rippra_stream_shutdown(rippra_stream *s);
@@ -86,8 +85,7 @@ void rippra_stream_shutdown(rippra_stream *s);
  *  Returns a frame_id (>0) on success, -1 if ring buffer is full.
  *  The caller retains ownership of frame[] (it is copied internally).
  */
-int64_t rippra_stream_enqueue(rippra_stream *s,
-                               const double *frame, int w, int h);
+int64_t rippra_stream_enqueue(rippra_stream *s, const double *frame, int w, int h);
 
 /* Return the number of frames waiting to be processed. */
 int rippra_stream_pending(rippra_stream *s);
@@ -114,9 +112,8 @@ const rippra_stream_result *rippra_stream_dequeue(rippra_stream *s);
 /* ---- Convenience: process + dequeue in one call ------------------------- */
 
 /* Process one frame and get result. Blocking version (busy-waits). */
-const rippra_stream_result *rippra_stream_process_one(rippra_stream *s,
-                                                       const double *frame,
-                                                       int w, int h);
+const rippra_stream_result *rippra_stream_process_one(rippra_stream *s, const double *frame, int w,
+                                                      int h);
 
 /* ---- Turbulence window --------------------------------------------------- */
 
@@ -124,6 +121,14 @@ const rippra_stream_result *rippra_stream_process_one(rippra_stream *s,
  *  Must be called before any processing.
  */
 void rippra_stream_set_turbulence_window(rippra_stream *s, int nframes);
+
+/*
+ * Set the ONNX Runtime slope-completion model path.  If the model can be
+ * loaded, DEGRADED frames are repaired by predictive_ao_complete_slopes() before
+ * reconstruction.  If loading fails or the model is unavailable, the pipeline
+ * falls back to spatial nearest-neighbour interpolation.
+ */
+void rippra_stream_set_slope_model(rippra_stream *s, const char *onnx_path);
 
 #ifdef __cplusplus
 }

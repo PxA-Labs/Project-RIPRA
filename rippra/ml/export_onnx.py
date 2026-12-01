@@ -25,6 +25,7 @@ def export_model(model, dummy_input, save_path, model_name, device='cpu'):
         output_names=['output'],
         dynamic_axes={'input': {0: 'batch_size'}, 'output': {0: 'batch_size'}},
         opset_version=17,
+        dynamo=False,
     )
     size_kb = os.path.getsize(save_path) / 1024
     print(f"  Saved: {fname} ({size_kb:.1f} KB)")
@@ -100,6 +101,9 @@ def main():
         lstm_model.load_state_dict(lstm_ckpt['model_state_dict'])
         lstm_dummy = torch.randn(1, 10, nmodes, dtype=torch.float32)  # lookback=10
         export_model(lstm_model, lstm_dummy, os.path.join(output_dir, "wavefront_lstm.onnx"), "WavefrontLSTM")
+
+    # Completion has a separate exporter so it cannot overwrite legacy models.
+    # python ml/export_slope_completion.py --checkpoint ... --output ...
 
     print(f"\nAll ONNX models saved to: {output_dir}/")
     print("Files:")

@@ -1,0 +1,64 @@
+{
+  "training_ref": "shlokparekh08/ripra-spatial-residual-3seeds-20261201",
+  "training_version": 1,
+  "training_manifest_sha256": "7847eaf327139428163f360e44b68f2c65198899d5b8a95e05c37b69a48a545e",
+  "onnxruntime_version": "1.22.0",
+  "absolute_tolerance_px": 0.0001,
+  "training_executed": false,
+  "checks": [
+    {
+      "seed": 42,
+      "frame": 10,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "4f153ddd836c52b6eaf098a8cee3e066565d60791fcceb447d785138de74a3eb"
+    },
+    {
+      "seed": 42,
+      "frame": 10010,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "4f153ddd836c52b6eaf098a8cee3e066565d60791fcceb447d785138de74a3eb"
+    },
+    {
+      "seed": 42,
+      "frame": 19999,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "4f153ddd836c52b6eaf098a8cee3e066565d60791fcceb447d785138de74a3eb"
+    },
+    {
+      "seed": 43,
+      "frame": 10,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "187d85a7d75f203596be101133cfaf2e28e01d57f8785808ba7ce8de6bb5496d"
+    },
+    {
+      "seed": 43,
+      "frame": 10010,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "187d85a7d75f203596be101133cfaf2e28e01d57f8785808ba7ce8de6bb5496d"
+    },
+    {
+      "seed": 43,
+      "frame": 19999,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "187d85a7d75f203596be101133cfaf2e28e01d57f8785808ba7ce8de6bb5496d"
+    },
+    {
+      "seed": 44,
+      "frame": 10,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "904a318e0ff1c7aa45b0bc124e58b4312d3e182e9f1840ed79b274a8f8f01357"
+    },
+    {
+      "seed": 44,
+      "frame": 10010,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "904a318e0ff1c7aa45b0bc124e58b4312d3e182e9f1840ed79b274a8f8f01357"
+    },
+    {
+      "seed": 44,
+      "frame": 19999,
+      "result": "PASS: C completion matches precision-defined reference; max error 0 px",
+      "model_sha256": "904a318e0ff1c7aa45b0bc124e58b4312d3e182e9f1840ed79b274a8f8f01357"
+    }
+  ]
+}
